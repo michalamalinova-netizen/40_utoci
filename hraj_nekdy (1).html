@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Hra - Mám tě!</title>
+  <style>
+    html,body{height:100%;margin:0;background:#0b0b0f;color:#fff;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial}
+    #gameWrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(180deg,#111 0%,#0a0a0a 100%)}
+    canvas{width:100%;height:100%;display:block}
+    #ui{position:fixed;left:0;right:0;top:10px;display:flex;justify-content:center;gap:10px;pointer-events:none}
+    button{pointer-events:auto;padding:10px 14px;border-radius:12px;border:0;background:#222;color:#fff;font-weight:600}
+    #overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.6);backdrop-filter:blur(2px);z-index:30;display:none}
+    #overlay .msg{background:#111;padding:24px;border-radius:12px;max-width:90%;text-align:center}
+    .smallNote{font-size:13px;opacity:0.8;text-align:center;margin-top:8px}
+  </style>
+</head>
+<body>
+  <div id="gameWrap">
+    <canvas id="c"></canvas>
+    <div id="overlay"><div class="msg"><h2 id="endTitle">Mám tě!</h2><p id="endText">Tato hra fakt nejde vyhrát. Všechno nejlepší!</p><div style="height:8px"></div><button id="restart">Hrát znovu</button></div></div>
+    <div id="ui">
+      <button id="startBtn">Start - povolit gyroskop & celé obrazovka</button>
+    </div>
+  </div>
+
+<script>
+// ---- zvuky (jemné, krátké) ----
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function playTone(freq, dur, type='sine', vol=0.2){
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  o.connect(g);
+  g.connect(audioCtx.destination);
+  g.gain.setValueAtTime(vol, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+  o.start();
+  o.stop(audioCtx.currentTime + dur);
+}
+function playStartSound(){
+  playTone(880, 0.25, 'sine', 0.15);
+  setTimeout(()=>playTone(1320, 0.25, 'sine', 0.12), 200);
+}
+function playHitSound(){
+  playTone(220, 0.15, 'triangle', 0.2);
+  setTimeout(()=>playTone(160, 0.4, 'sine', 0.1), 120);
+}
+
+// ---- embedded image (player) ----
+const playerDataUri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADwAAABSCAYAAAAIArdYAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAABvSURBVGhD7c8xAQAwEMCw9z9HIYwQF7sQG3l1wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8G0EAAD//wMA8Gmi0gAAAABJRU5ErkJggg==';
+
+// ---- game code ----
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = window.innerWidth, H = window.innerHeight;
+function resize(){
+  canvas.width = window.innerWidth * (window.devicePixelRatio || 1);
+  canvas.height = window.innerHeight * (window.devicePixelRatio || 1);
+  canvas.style.width = window.innerWidth+'px';
+  canvas.style.height = window.innerHeight+'px';
+  ctx.setTransform(window.devicePixelRatio || 1,0,0,window.devicePixelRatio || 1,0,0);
+  W = canvas.width / (window.devicePixelRatio || 1);
+  H = canvas.height / (window.devicePixelRatio || 1);
+  if(player){
+    player.x = Math.max(player.r, Math.min(W-player.r, player.x));
+    player.y = Math.max(player.r, Math.min(H-player.r, player.y));
+  }
+}
+window.addEventListener('resize', resize);
+resize();
+
+// player
+const playerImg = new Image();
+let playerImgLoaded = false;
+let playerImgBroken = false;
+playerImg.onload = () => { playerImgLoaded = true; if(!player) initPlayer(); };
+playerImg.onerror = () => { playerImgBroken = true; console.warn('Player image failed to load — using fallback.'); if(!player) initPlayer(); };
+playerImg.src = playerDataUri;
+
+let player = null;
+function initPlayer(){ if(!player) player = {x: W/2, y: H/2, r: Math.min(70, Math.max(40, Math.min(W,H) * 0.12))}; }
+initPlayer();
+
+// shots
+let bullets = [];
+let spawnInterval = 1000;
+let lastSpawn=0;
+let speedBase = 60;
+let accel = 3;
+let startTime = null;
+let running = false;
+let finished = false;
+
+function drawBullet(b){
+  ctx.beginPath();
+  ctx.fillStyle='#ff4d4d';
+  ctx.arc(b.x,b.y,b.r,0,Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.font = Math.max(12, b.r*0.9)+'px sans-serif';
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  ctx.fillText('40', b.x, b.y+1);
+}
+
+function spawnBullet(){
+  const side = Math.floor(Math.random()*4);
+  let x,y;
+  if(side===0){x = -30; y = Math.random()*H}
+  if(side===1){x = W+30; y = Math.random()*H}
+  if(side===2){x = Math.random()*W; y = -30}
+  if(side===3){x = Math.random()*W; y = H+30}
+  const angle = Math.atan2(player.y - y, player.x - x) + (Math.random()-0.5)*0.6;
+  const speed = speedBase + Math.random()*40;
+  bullets.push({x,y,dx:Math.cos(angle)*speed, dy:Math.sin(angle)*speed, r:28});
+}
+
+function update(dt){
+  if(!running) return;
+  const t = (Date.now()-startTime)/1000;
+  const globalSpeedMul = 1 + accel * (t/10);
+  if(Date.now()-lastSpawn > spawnInterval){ spawnBullet(); lastSpawn=Date.now(); }
+  for(let b of bullets){ b.x += b.dx * dt * globalSpeedMul; b.y += b.dy * dt * globalSpeedMul; }
+  bullets = bullets.filter(b => b.x>-100 && b.x < W+100 && b.y>-100 && b.y < H+100);
+  const pr = player.r*0.7;
+  for(let b of bullets){
+    const dx = b.x - player.x, dy = b.y - player.y;
+    const dist2 = dx*dx + dy*dy;
+    if(dist2 < (b.r+pr)*(b.r+pr)){
+      endGame();
+      break;
+    }
+  }
+}
+
+function draw(){
+  ctx.fillStyle = '#0b0b0f';
+  ctx.fillRect(0,0,W,H);
+  for(let b of bullets) drawBullet(b);
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI*2);
+  ctx.closePath();
+  ctx.clip();
+  if(playerImgLoaded && !playerImgBroken){
+    try{ ctx.drawImage(playerImg, player.x-player.r, player.y-player.r, player.r*2, player.r*2); }
+    catch(err){ console.error('drawImage failed:', err); playerImgBroken=true; drawPlayerFallback(); }
+  } else {
+    drawPlayerFallback();
+  }
+  ctx.restore();
+}
+
+function drawPlayerFallback(){
+  ctx.beginPath();
+  ctx.fillStyle = '#2a2a2a';
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = Math.max(18, player.r*0.5)+'px sans-serif';
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  ctx.fillText(':)', player.x, player.y + 2);
+}
+
+let lastFrame = performance.now();
+function frame(now){
+  const dt = Math.min(0.05,(now - lastFrame)/1000);
+  lastFrame = now;
+  update(dt);
+  draw();
+  if(!finished) requestAnimationFrame(frame);
+}
+
+function endGame(){
+  finished = true; running=false;
+  document.getElementById('overlay').style.display='flex';
+  playHitSound();
+}
+
+let haveGyro=false;
+function handleOrientation(e){
+  const gamma = e.gamma || 0; const beta = e.beta || 0;
+  const sx = gamma/30; const sy = beta/30;
+  const targetX = player.x + sx * 12;
+  const targetY = player.y + sy * 8;
+  player.x += (targetX - player.x) * 0.15;
+  player.y += (targetY - player.y) * 0.15;
+  player.x = Math.max(player.r, Math.min(W-player.r, player.x));
+  player.y = Math.max(player.r, Math.min(H-player.r, player.y));
+}
+
+let dragging=false;
+canvas.addEventListener('touchstart', (ev)=>{ if(!running) return; dragging=true; ev.preventDefault();});
+canvas.addEventListener('touchmove', (ev)=>{ if(!dragging) return; const t=ev.touches[0]; player.x = t.clientX; player.y = t.clientY;}, {passive:false});
+canvas.addEventListener('touchend', ()=>{dragging=false});
+
+async function startGame(){
+  const el = document.documentElement;
+  if(el.requestFullscreen) await el.requestFullscreen().catch(()=>{});
+  if(typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function'){
+    try{
+      const resp = await DeviceOrientationEvent.requestPermission();
+      if(resp === 'granted'){
+        window.addEventListener('deviceorientation', handleOrientation);
+        haveGyro=true;
+      } else haveGyro=false;
+    }catch(err){ haveGyro=false; }
+  } else {
+    if(window.DeviceOrientationEvent) { window.addEventListener('deviceorientation', handleOrientation); haveGyro=true; }
+  }
+  if(audioCtx.state === 'suspended') await audioCtx.resume();
+  playStartSound();
+  if(!player) initPlayer();
+  startTime = Date.now(); lastSpawn = Date.now(); running=true; finished=false; bullets=[];
+  document.getElementById('overlay').style.display='none';
+  lastFrame = performance.now();
+  requestAnimationFrame(frame);
+}
+
+const startBtn = document.getElementById('startBtn');
+startBtn.addEventListener('click', ()=>{
+  startBtn.disabled=true; startBtn.textContent='Spuštěno — nakláněj telefon';
+  startGame();
+});
+
+document.getElementById('restart').addEventListener('click', ()=>{
+  document.getElementById('overlay').style.display='none';
+  finished=false; running=true; bullets=[]; startTime=Date.now(); lastSpawn=Date.now(); requestAnimationFrame(frame);
+  playStartSound();
+});
+
+document.body.addEventListener('touchmove', function(e){ if(running) e.preventDefault(); }, {passive:false});
+</script>
+</body>
+</html>
